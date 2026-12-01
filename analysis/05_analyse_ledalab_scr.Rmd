@@ -431,7 +431,7 @@ scrlist_files <- scrlist_files[participant_keep(tolower(str_extract(basename(scr
 # A file that is empty (0 bytes, no header) or can't be read is skipped and listed
 # below instead of stopping the knit. An empty file usually means Ledalab's SCR-list
 # export failed for that participant (or Box hasn't finished syncing it): re-run
-# ledalab/run_ledalab_batch.m, which redoes participants with empty output files.
+# ledalab/run_ledalab_batch_cda.m, which redoes participants with empty output files.
 # A file with only the header row is fine
 # and means no SCRs were detected.
 scrlist_skipped <- tibble(file = character(), reason = character())

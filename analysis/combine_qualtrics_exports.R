@@ -14,6 +14,10 @@
 #   holds most responses.
 #   A file that doesn't (e.g. exported with choice text instead of values, or
 #   re-saved in Excel) is skipped and listed, so formats are never mixed.
+#   18 Nov 2026: the lowercase follow-up_<date>_110xxx.csv files come from a
+#   second Qualtrics export (11:00, UTC timestamps, CHOICE TEXT answers). Their
+#   headers differ from the 06:00 numeric exports only in the timeZone, but the
+#   answers are text, so they must stay skipped. Do not relax this check.
 # - A response (ResponseId) in several exports is kept once, from the newest file.
 # - The combined file is only replaced if it has at least as many responses as
 #   before, so a missing/moved raw file can't silently drop participants.

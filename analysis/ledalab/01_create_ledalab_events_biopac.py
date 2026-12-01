@@ -105,6 +105,12 @@ ACQ_SUFFIX = '_physiology_trimmed.acq'
 # second or two into the file. On an untrimmed session it is several minutes in.
 MAX_BASELINE_ONSET_S = 30.0
 
+# Override for recordings that ARE trimmed, just loosely (baseline a bit over the
+# limit above). Participants listed here get a warning instead of a rejection for
+# the late-baseline check ONLY — missing conditions and conditions-before-baseline
+# still reject. Check the file by eye before adding someone. IDs ignore case.
+ALLOW_LATE_BASELINE = []   # e.g. ['r4598']
+
 # Maps BIOPAC channel name → block-level condition label.
 # See "NOTE ON CHANNEL MAPPING" above: the names are accurate, P = positive and
 # N = negative. The two induction channels per valence are merged so that the
@@ -169,7 +175,7 @@ def find_events(channel, threshold=0.5, min_dur_s=1.0):
     return events
 
 
-def validate_trimmed(rows):
+def validate_trimmed(rows, allow_late_baseline=False):
     """Return a list of reasons these onsets do not look like trimmed data.
 
     Catches the untrimmed-input failure mode: on a full session recording the
@@ -188,9 +194,12 @@ def validate_trimmed(rows):
 
     baseline = by_condition['baseline']
     if baseline > MAX_BASELINE_ONSET_S:
-        problems.append(
-            'baseline starts at %.1fs (expected < %.0fs) — this looks like an '
-            'untrimmed recording' % (baseline, MAX_BASELINE_ONSET_S))
+        msg = ('baseline starts at %.1fs (expected < %.0fs) — this looks like an '
+               'untrimmed recording' % (baseline, MAX_BASELINE_ONSET_S))
+        if allow_late_baseline:
+            print('  ⚠  OVERRIDE (ALLOW_LATE_BASELINE): %s — written anyway' % msg)
+        else:
+            problems.append(msg)
 
     early = {c: t for c, t in by_condition.items() if c != 'baseline' and t < baseline}
     if early:
@@ -261,8 +270,9 @@ def save_nid_map(nid_map, filepath):
 
 # ── MAIN ──────────────────────────────────────────────────────────────────────
 
-def main(rerun_all=False, rerun=()):
+def main(rerun_all=False, rerun=(), allow_late_baseline=()):
     rerun = {str(p).strip().lower() for p in rerun}
+    allow_late = {str(p).strip().lower() for p in allow_late_baseline}
     acq_files = find_acq_files(RAW_PHYSIOLOGY_DIR)
     if not acq_files:
         raise FileNotFoundError(
@@ -339,12 +349,14 @@ def main(rerun_all=False, rerun=()):
         for condition, onsets in condition_onsets.items():
             rows.append((condition, min(onsets)))
 
-        problems = validate_trimmed(rows)
+        problems = validate_trimmed(rows, allow_late_baseline=pid in allow_late)
         if problems:
             print(f'  ✗ REJECTED — {pid} does not look like trimmed data:')
             for p in problems:
                 print(f'      - {p}')
             print('    No event file written for this participant.')
+            if not any('missing' in p or 'before baseline' in p for p in problems):
+                print(f'    If the file is trimmed, just loosely, add \'{pid}\' to ALLOW_LATE_BASELINE or pass --allow-late-baseline {pid}.')
             skipped[pid] = problems
             continue
 
@@ -390,6 +402,10 @@ if __name__ == '__main__':
     parser.add_argument('--rerun', nargs='+', default=[], metavar='ID',
                         help='also redo these participants (IDs ignore case)')
     parser.add_argument('--rerun-all', action='store_true', help='redo every participant')
+    parser.add_argument('--allow-late-baseline', nargs='+', default=[], metavar='ID',
+                        help='write these participants even if baseline starts after '
+                             'MAX_BASELINE_ONSET_S (loosely trimmed files; IDs ignore case)')
     args, _unknown = parser.parse_known_args()   # tolerate IDE-injected args
     sys.exit(main(rerun_all=RERUN_ALL or args.rerun_all,
-                  rerun=[*RERUN_PARTICIPANTS, *args.rerun]))
+                  rerun=[*RERUN_PARTICIPANTS, *args.rerun],
+                  allow_late_baseline=[*ALLOW_LATE_BASELINE, *args.allow_late_baseline]))

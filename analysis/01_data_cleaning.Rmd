@@ -18,7 +18,7 @@ knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
 This document cleans and concatenates the raw PsychoPy output files from the Biosignals2 emotion-induction study, producing two analysis-ready CSVs:
 
 - **`biosignals2_selfreport_ratings.csv`** — self-report ratings (valence, arousal, approach-avoidance, emotion label/intensity) in long format, with one row per experimental phase per participant.
-- **`biosignals2_webcambiometrics_online.csv`** — ONLINE webcam biometrics (computed live by PsychoPy during the session, not the offline 002_run_webcam_biometrics.py results; heart rate, facial action units, gaze) sampled continuously throughout the session, with each row labelled by experimental phase.
+- **`biosignals2_webcambiometrics_online.csv`** — ONLINE webcam biometrics (computed live by PsychoPy during the session, not the offline 002_run_webcam_biometrics.py results; heart rate, facial action units, gaze) sampled continuously throughout the session, with each row labelled by experimental phase. **Only made when `LOAD_WEBCAM_ONLINE <- TRUE` in config.R** (off by default: slow to load, and only the pilots are labelled at present).
 
 ### Experimental design
 
@@ -87,6 +87,13 @@ source(config_path)
 
 psychopy_data_dir <- PSYCHOPY_DATA_DIR
 clean_data_dir    <- COMBINED_PSYCHO_DIR
+
+# Online webcam biometrics (the raw _biometrics.csv files) are big and slow to load, and only
+# the pilots get labelled with blocks at present, so they are skipped unless config.R sets
+# LOAD_WEBCAM_ONLINE <- TRUE. When skipped, biosignals2_webcambiometrics_online.csv is not
+# rewritten (any older copy is left as it is).
+load_webcam_online <- isTRUE(get0("LOAD_WEBCAM_ONLINE", ifnotfound = FALSE))
+cat("Online webcam biometrics:", if (load_webcam_online) "LOADED" else "skipped (LOAD_WEBCAM_ONLINE = FALSE)", "\n")
 ```
 
 ------------------------------------------------------------------------
@@ -134,13 +141,60 @@ load_csv_set <- function(files) {
     type_convert(guess_integer = FALSE)
 }
 
-raw_task       <- load_csv_set(task_files)
-raw_biometrics <- load_csv_set(biometrics_files)
+# Biometrics files hold one row per webcam frame (~30 per second, ~70 columns), so reading
+# them as text and re-guessing types afterwards (as above) is very slow and memory-hungry.
+# They get data.table::fread instead, which guesses types per file in C. The PsychoPy
+# biometrics server writes missing values as the text "None", so that is read as NA.
+# All columns are numeric except gaze_state (text) and face / hr_peak (TRUE/FALSE).
+BIO_TEXT_COLS    <- c("participant_id", "gaze_state")
+BIO_LOGICAL_COLS <- c("face", "hr_peak")
 
+load_biometrics_set <- function(files) {
+  if (!requireNamespace("data.table", quietly = TRUE))
+    stop("LOAD_WEBCAM_ONLINE = TRUE needs the data.table package: install.packages(\"data.table\")")
+  dfs <- lapply(files, function(path) {
+    df <- data.table::fread(path, na.strings = c("", "NA", "None"),
+                            encoding = "UTF-8", showProgress = FALSE)
+    data.table::setnames(df, 1, gsub("^\ufeff", "", names(df)[1]))  # strip BOM if fread left one
+    data.table::set(df, j = "participant_id", value = extract_pid(path))
+    df
+  })
+  # fill = TRUE: older files may lack newer columns (e.g. rgb_r/g/b); they become NA
+  out <- data.table::rbindlist(dfs, use.names = TRUE, fill = TRUE)
+  out <- tibble::as_tibble(out)
+
+  # Make types consistent across files: a column that was all-NA in one file, or held
+  # stray text in another, may have come through as logical or character.
+  for (col in setdiff(names(out), BIO_TEXT_COLS)) {
+    x <- out[[col]]
+    if (col %in% BIO_LOGICAL_COLS) {
+      if (!is.logical(x)) out[[col]] <- toupper(as.character(x)) == "TRUE"
+      next
+    }
+    if (is.numeric(x)) next
+    num <- suppressWarnings(as.numeric(as.character(x)))
+    n_lost <- sum(!is.na(x) & is.na(num))
+    if (n_lost > 0)
+      warning(sprintf("Biometrics column '%s': %d non-numeric value(s) set to NA", col, n_lost))
+    out[[col]] <- num
+  }
+  out
+}
+
+raw_task <- load_csv_set(task_files)
 cat("Task files loaded      :", length(task_files), "\n")
-cat("Task participants      :", paste(sort(unique(raw_task$participant_id)),       collapse = ", "), "\n")
-cat("Biometrics files loaded:", length(biometrics_files), "\n")
-cat("Biometrics participants:", paste(sort(unique(raw_biometrics$participant_id)), collapse = ", "), "\n")
+cat("Task participants      :", paste(sort(unique(raw_task$participant_id)), collapse = ", "), "\n")
+
+if (load_webcam_online) {
+  t0 <- Sys.time()
+  raw_biometrics <- load_biometrics_set(biometrics_files)
+  cat("Biometrics files loaded:", length(biometrics_files),
+      sprintf("(%s rows, %.1f min)", format(nrow(raw_biometrics), big.mark = ","),
+              as.numeric(difftime(Sys.time(), t0, units = "mins"))), "\n")
+  cat("Biometrics participants:", paste(sort(unique(raw_biometrics$participant_id)), collapse = ", "), "\n")
+} else {
+  cat("Biometrics files found :", length(biometrics_files), "(not loaded)\n")
+}
 ```
 
 ------------------------------------------------------------------------
@@ -341,62 +395,66 @@ The biometrics stream is continuous. We label each sample by matching its timest
 **Clock alignment:** The biometrics `mono_time` column and PsychoPy's internal clock share the same monotonic source (confirmed via the per-session `_clocksync.json` file). They differ by a small per-session offset (≈ 0.6 s) representing the lag between biometrics recording start and experiment start. We estimate this offset per participant from `time_since_recording_start` (logged by PsychoPy on the biometrics clock) and apply it to convert PsychoPy event times to the biometrics clock.
 
 ```{r biometrics-label}
-# Per-participant clock offset: biometrics mono_time − PsychoPy internal clock
-# time_since_recording_start is logged by PsychoPy on the biometrics clock,
-# so offset = time_since_recording_start − thisRow.t ≈ 0.6 s per session.
-clock_offset <- raw_task |>
-  filter(!is.na(time_since_recording_start), !is.na(`thisRow.t`)) |>
-  mutate(offset = as.numeric(time_since_recording_start) - as.numeric(`thisRow.t`)) |>
-  filter(abs(offset) < 10) |>  # drop anomalous rows (e.g. computer sleep/wake)
-  group_by(participant_id) |>
-  summarise(clock_offset_s = median(offset, na.rm = TRUE), .groups = "drop")
+if (load_webcam_online) {
+  # Per-participant clock offset: biometrics mono_time − PsychoPy internal clock
+  # time_since_recording_start is logged by PsychoPy on the biometrics clock,
+  # so offset = time_since_recording_start − thisRow.t ≈ 0.6 s per session.
+  clock_offset <- raw_task |>
+    filter(!is.na(time_since_recording_start), !is.na(`thisRow.t`)) |>
+    mutate(offset = as.numeric(time_since_recording_start) - as.numeric(`thisRow.t`)) |>
+    filter(abs(offset) < 10) |>  # drop anomalous rows (e.g. computer sleep/wake)
+    group_by(participant_id) |>
+    summarise(clock_offset_s = median(offset, na.rm = TRUE), .groups = "drop")
 
-# Build event time windows, converting PsychoPy times to biometrics clock
-baseline_windows <- raw_task |>
-  filter(!is.na(`baseline.started`)) |>
-  left_join(clock_offset, by = "participant_id") |>
-  transmute(participant_id, phase = "baseline", condition = NA_character_, video_id = NA_character_,
-            start_bio = as.numeric(`baseline.started`) + clock_offset_s,
-            end_bio   = as.numeric(`baseline.stopped`)  + clock_offset_s)
+  # Build event time windows, converting PsychoPy times to biometrics clock
+  baseline_windows <- raw_task |>
+    filter(!is.na(`baseline.started`)) |>
+    left_join(clock_offset, by = "participant_id") |>
+    transmute(participant_id, phase = "baseline", condition = NA_character_, video_id = NA_character_,
+              start_bio = as.numeric(`baseline.started`) + clock_offset_s,
+              end_bio   = as.numeric(`baseline.stopped`)  + clock_offset_s)
 
-# Condition and video_id inferred from stim_path (the file path used to play the video),
-# which is populated on stimulus timing rows. Note: origional_video_id is on the
-# *rating* rows and identifies which specific stimulus the participant is rating —
-# it is not available on the timing rows used here.
-stimulus_windows <- raw_task |>
-  filter(!is.na(`stimuli.started`), !is.na(stim_path), stim_path != "") |>
-  left_join(clock_offset, by = "participant_id") |>
-  transmute(participant_id, phase = "stimulus",
-            condition = case_when(
-              str_detect(stim_path, "/P|/p") ~ "positive",
-              str_detect(stim_path, "/N|/n") ~ "negative",
-              TRUE ~ NA_character_
-            ),
-            video_id  = str_remove(basename(stim_path), "\\.[^.]+$"),
-            start_bio = as.numeric(`stimuli.started`) + clock_offset_s,
-            end_bio   = as.numeric(`stimuli.stopped`)  + clock_offset_s)
+  # Condition and video_id inferred from stim_path (the file path used to play the video),
+  # which is populated on stimulus timing rows. Note: origional_video_id is on the
+  # *rating* rows and identifies which specific stimulus the participant is rating —
+  # it is not available on the timing rows used here.
+  stimulus_windows <- raw_task |>
+    filter(!is.na(`stimuli.started`), !is.na(stim_path), stim_path != "") |>
+    left_join(clock_offset, by = "participant_id") |>
+    transmute(participant_id, phase = "stimulus",
+              condition = case_when(
+                str_detect(stim_path, "/P|/p") ~ "positive",
+                str_detect(stim_path, "/N|/n") ~ "negative",
+                TRUE ~ NA_character_
+              ),
+              video_id  = str_remove(basename(stim_path), "\\.[^.]+$"),
+              start_bio = as.numeric(`stimuli.started`) + clock_offset_s,
+              end_bio   = as.numeric(`stimuli.stopped`)  + clock_offset_s)
 
-recovery_windows <- raw_task |>
-  filter(!is.na(`stim_recovery.started`)) |>
-  left_join(clock_offset, by = "participant_id") |>
-  transmute(participant_id, phase = "recovery", condition, video_id = NA_character_,
-            start_bio = as.numeric(`stim_recovery.started`) + clock_offset_s,
-            end_bio   = as.numeric(`stim_recovery.stopped`)  + clock_offset_s)
+  recovery_windows <- raw_task |>
+    filter(!is.na(`stim_recovery.started`)) |>
+    left_join(clock_offset, by = "participant_id") |>
+    transmute(participant_id, phase = "recovery", condition, video_id = NA_character_,
+              start_bio = as.numeric(`stim_recovery.started`) + clock_offset_s,
+              end_bio   = as.numeric(`stim_recovery.stopped`)  + clock_offset_s)
 
-event_windows <- bind_rows(baseline_windows, stimulus_windows, recovery_windows) |>
-  filter(!is.na(start_bio), !is.na(end_bio))
+  event_windows <- bind_rows(baseline_windows, stimulus_windows, recovery_windows) |>
+    filter(!is.na(start_bio), !is.na(end_bio))
 
-# Range-join: label each biometrics sample with the phase its mono_time falls in.
-# Samples during rating screens / instructions have no matching window and are dropped.
-raw_biometrics_labelled <- raw_biometrics |>
-  mutate(mono_time = as.numeric(mono_time)) |>
-  left_join(event_windows,
-            by = join_by(participant_id, between(mono_time, start_bio, end_bio))) |>
-  select(-start_bio, -end_bio) |>
-  filter(!is.na(phase)) |>
-  relocate(participant_id, phase, condition, video_id)
+  # Range-join: label each biometrics sample with the phase its mono_time falls in.
+  # Samples during rating screens / instructions have no matching window and are dropped.
+  raw_biometrics_labelled <- raw_biometrics |>
+    mutate(mono_time = as.numeric(mono_time)) |>
+    left_join(event_windows,
+              by = join_by(participant_id, between(mono_time, start_bio, end_bio))) |>
+    select(-start_bio, -end_bio) |>
+    filter(!is.na(phase)) |>
+    relocate(participant_id, phase, condition, video_id)
 
-count(raw_biometrics_labelled, participant_id, phase, condition)
+  print(count(raw_biometrics_labelled, participant_id, phase, condition))
+} else {
+  cat("Skipped: LOAD_WEBCAM_ONLINE = FALSE\n")
+}
 ```
 
 ------------------------------------------------------------------------
@@ -410,19 +468,21 @@ cond_levels <- c("baseline", "negative_induction", "post_negative_induction_reco
                  "positive_induction", "post_positive_induction_recovery")
 
 # --- Biometrics: merge phase + condition into single label ---
-raw_biometrics_labelled <- raw_biometrics_labelled |>
-  mutate(
-    condition = factor(case_when(
-      phase == "baseline"                            ~ "baseline",
-      phase == "stimulus" & condition == "negative"  ~ "negative_induction",
-      phase == "recovery" & condition == "negative"  ~ "post_negative_induction_recovery",
-      phase == "stimulus" & condition == "positive"  ~ "positive_induction",
-      phase == "recovery" & condition == "positive"  ~ "post_positive_induction_recovery",
-      TRUE ~ NA_character_
-    ), levels = cond_levels)
-  ) |>
-  select(-phase) |>
-  relocate(participant_id, condition, video_id)
+if (load_webcam_online) {
+  raw_biometrics_labelled <- raw_biometrics_labelled |>
+    mutate(
+      condition = factor(case_when(
+        phase == "baseline"                            ~ "baseline",
+        phase == "stimulus" & condition == "negative"  ~ "negative_induction",
+        phase == "recovery" & condition == "negative"  ~ "post_negative_induction_recovery",
+        phase == "stimulus" & condition == "positive"  ~ "positive_induction",
+        phase == "recovery" & condition == "positive"  ~ "post_positive_induction_recovery",
+        TRUE ~ NA_character_
+      ), levels = cond_levels)
+    ) |>
+    select(-phase) |>
+    relocate(participant_id, condition, video_id)
+}
 
 # --- Task data: pivot to long format ---
 # block_start_valence/arousal = state rating at the START of the block (baseline only:
@@ -538,12 +598,16 @@ dir.create(clean_data_dir, showWarnings = FALSE, recursive = TRUE)
 # Drop internal bookkeeping columns before saving
 clean_data_long <- select(clean_data_long, -data_version)
 
-write_csv(clean_data_long,          file.path(clean_data_dir, "biosignals2_selfreport_ratings.csv"))
-write_csv(raw_biometrics_labelled,  file.path(clean_data_dir, "biosignals2_webcambiometrics_online.csv"))
-
+write_csv(clean_data_long, file.path(clean_data_dir, "biosignals2_selfreport_ratings.csv"))
 cat("Saved to:", clean_data_dir, "\n")
 cat("  biosignals2_selfreport_ratings.csv —", nrow(clean_data_long), "rows\n")
-cat("  biosignals2_webcambiometrics_online.csv   —", nrow(raw_biometrics_labelled), "rows\n")
+
+if (load_webcam_online) {
+  write_csv(raw_biometrics_labelled, file.path(clean_data_dir, "biosignals2_webcambiometrics_online.csv"))
+  cat("  biosignals2_webcambiometrics_online.csv   —", nrow(raw_biometrics_labelled), "rows\n")
+} else {
+  cat("  biosignals2_webcambiometrics_online.csv   — not rewritten (LOAD_WEBCAM_ONLINE = FALSE)\n")
+}
 ```
 
 ------------------------------------------------------------------------

@@ -11,7 +11,7 @@
 
 <meta name="author" content />
 
-<meta name="date" content="2026-10-29" />
+<meta name="date" content="2026-11-25" />
 
 <title>Biosignals2 — Data Cleaning &amp; Concatenation</title>
 
@@ -1570,7 +1570,7 @@ border-radius: 0px;
 <h1 class="title toc-ignore">Biosignals2 — Data Cleaning &amp;
 Concatenation</h1>
 <h4 class="author"></h4>
-<h4 class="date">2026-10-29</h4>
+<h4 class="date">2026-11-25</h4>
 
 </div>
 
@@ -1589,7 +1589,10 @@ participant.</li>
 — ONLINE webcam biometrics (computed live by PsychoPy during the
 session, not the offline 002_run_webcam_biometrics.py results; heart
 rate, facial action units, gaze) sampled continuously throughout the
-session, with each row labelled by experimental phase.</li>
+session, with each row labelled by experimental phase. <strong>Only made
+when <code>LOAD_WEBCAM_ONLINE &lt;- TRUE</code> in config.R</strong>
+(off by default: slow to load, and only the pilots are labelled at
+present).</li>
 </ul>
 <div id="experimental-design" class="section level3">
 <h3>Experimental design</h3>
@@ -1698,7 +1701,15 @@ config_path &lt;- file.path(project_dir, &quot;config.R&quot;)
 source(config_path)
 
 psychopy_data_dir &lt;- PSYCHOPY_DATA_DIR
-clean_data_dir    &lt;- COMBINED_PSYCHO_DIR</code></pre>
+clean_data_dir    &lt;- COMBINED_PSYCHO_DIR
+
+# Online webcam biometrics (the raw _biometrics.csv files) are big and slow to load, and only
+# the pilots get labelled with blocks at present, so they are skipped unless config.R sets
+# LOAD_WEBCAM_ONLINE &lt;- TRUE. When skipped, biosignals2_webcambiometrics_online.csv is not
+# rewritten (any older copy is left as it is).
+load_webcam_online &lt;- isTRUE(get0(&quot;LOAD_WEBCAM_ONLINE&quot;, ifnotfound = FALSE))
+cat(&quot;Online webcam biometrics:&quot;, if (load_webcam_online) &quot;LOADED&quot; else &quot;skipped (LOAD_WEBCAM_ONLINE = FALSE)&quot;, &quot;\n&quot;)</code></pre>
+<pre><code>## Online webcam biometrics: skipped (LOAD_WEBCAM_ONLINE = FALSE)</code></pre>
 <hr />
 </div>
 <div id="load-raw-data" class="section level2">
@@ -1722,9 +1733,9 @@ source(file.path(analysis_dir, &quot;participant_status.R&quot;), local = TRUE)
 file_pids    &lt;- norm_participant_id(sub(&quot;_.*&quot;, &quot;&quot;, basename(csv_files)))
 dropped_test &lt;- sort(unique(file_pids[file_pids %in% test_ids()]))
 csv_files    &lt;- csv_files[!file_pids %in% test_ids()]
-if (length(dropped_test)) cat(&quot;Left out (test sessions):&quot;, paste(dropped_test, collapse = &quot;, &quot;), &quot;\n&quot;)</code></pre>
-<pre><code>## Left out (test sessions): 001, 002</code></pre>
-<pre class="r"><code># Split by file type — task and biometrics have different schemas
+if (length(dropped_test)) cat(&quot;Left out (test sessions):&quot;, paste(dropped_test, collapse = &quot;, &quot;), &quot;\n&quot;)
+
+# Split by file type — task and biometrics have different schemas
 task_files       &lt;- csv_files[!grepl(&quot;_biometrics\\.csv$&quot;, csv_files)]
 biometrics_files &lt;- csv_files[ grepl(&quot;_biometrics\\.csv$&quot;, csv_files)]
 
@@ -1746,17 +1757,62 @@ load_csv_set &lt;- function(files) {
     type_convert(guess_integer = FALSE)
 }
 
-raw_task       &lt;- load_csv_set(task_files)
-raw_biometrics &lt;- load_csv_set(biometrics_files)
+# Biometrics files hold one row per webcam frame (~30 per second, ~70 columns), so reading
+# them as text and re-guessing types afterwards (as above) is very slow and memory-hungry.
+# They get data.table::fread instead, which guesses types per file in C. The PsychoPy
+# biometrics server writes missing values as the text &quot;None&quot;, so that is read as NA.
+# All columns are numeric except gaze_state (text) and face / hr_peak (TRUE/FALSE).
+BIO_TEXT_COLS    &lt;- c(&quot;participant_id&quot;, &quot;gaze_state&quot;)
+BIO_LOGICAL_COLS &lt;- c(&quot;face&quot;, &quot;hr_peak&quot;)
 
+load_biometrics_set &lt;- function(files) {
+  if (!requireNamespace(&quot;data.table&quot;, quietly = TRUE))
+    stop(&quot;LOAD_WEBCAM_ONLINE = TRUE needs the data.table package: install.packages(\&quot;data.table\&quot;)&quot;)
+  dfs &lt;- lapply(files, function(path) {
+    df &lt;- data.table::fread(path, na.strings = c(&quot;&quot;, &quot;NA&quot;, &quot;None&quot;),
+                            encoding = &quot;UTF-8&quot;, showProgress = FALSE)
+    data.table::setnames(df, 1, gsub(&quot;^\ufeff&quot;, &quot;&quot;, names(df)[1]))  # strip BOM if fread left one
+    data.table::set(df, j = &quot;participant_id&quot;, value = extract_pid(path))
+    df
+  })
+  # fill = TRUE: older files may lack newer columns (e.g. rgb_r/g/b); they become NA
+  out &lt;- data.table::rbindlist(dfs, use.names = TRUE, fill = TRUE)
+  out &lt;- tibble::as_tibble(out)
+
+  # Make types consistent across files: a column that was all-NA in one file, or held
+  # stray text in another, may have come through as logical or character.
+  for (col in setdiff(names(out), BIO_TEXT_COLS)) {
+    x &lt;- out[[col]]
+    if (col %in% BIO_LOGICAL_COLS) {
+      if (!is.logical(x)) out[[col]] &lt;- toupper(as.character(x)) == &quot;TRUE&quot;
+      next
+    }
+    if (is.numeric(x)) next
+    num &lt;- suppressWarnings(as.numeric(as.character(x)))
+    n_lost &lt;- sum(!is.na(x) &amp; is.na(num))
+    if (n_lost &gt; 0)
+      warning(sprintf(&quot;Biometrics column &#39;%s&#39;: %d non-numeric value(s) set to NA&quot;, col, n_lost))
+    out[[col]] &lt;- num
+  }
+  out
+}
+
+raw_task &lt;- load_csv_set(task_files)
 cat(&quot;Task files loaded      :&quot;, length(task_files), &quot;\n&quot;)</code></pre>
-<pre><code>## Task files loaded      : 28</code></pre>
-<pre class="r"><code>cat(&quot;Task participants      :&quot;, paste(sort(unique(raw_task$participant_id)),       collapse = &quot;, &quot;), &quot;\n&quot;)</code></pre>
-<pre><code>## Task participants      : 7280, a5687, b365, b9036, d0866, d9466, d9858, e5510, e9587, e9967, g2313, g9788, h9149, i4155, k6294, m9351, n2026, n5879, o8244, p7259, r2433, r4755, s0723, s0943, s1250, s9642, s9686, un2956</code></pre>
-<pre class="r"><code>cat(&quot;Biometrics files loaded:&quot;, length(biometrics_files), &quot;\n&quot;)</code></pre>
-<pre><code>## Biometrics files loaded: 29</code></pre>
-<pre class="r"><code>cat(&quot;Biometrics participants:&quot;, paste(sort(unique(raw_biometrics$participant_id)), collapse = &quot;, &quot;), &quot;\n&quot;)</code></pre>
-<pre><code>## Biometrics participants: 7280, a5687, b365, b9036, d0866, d9466, d9858, e5510, e9587, e9967, g2313, h9149, i4155, k6294, m9351, n2026, n5879, p7259, r4755, s6752, s9642, un2956</code></pre>
+<pre><code>## Task files loaded      : 63</code></pre>
+<pre class="r"><code>cat(&quot;Task participants      :&quot;, paste(sort(unique(raw_task$participant_id)), collapse = &quot;, &quot;), &quot;\n&quot;)</code></pre>
+<pre><code>## Task participants      : 7280, a4124, a5687, b365, b9036, c4471, d0866, d2903, d9466, d9858, e4536, e4950, e5510, e7452, e9587, e9967, g2313, g9788, h7873, h9149, i4089, i4155, i4488, i7097, k6294, l1926, l8403, m9351, n2026, n2349, n5879, n6646, n6669, o0590, o6327, o8244, p7259, r2233, r2433, r3950, r4598, r4755, r9847, s0117, s0723, s0911, s0943, s1250, s1344, s3730, s7807, s9642, s9686, s9770, t1010, t4450, t6173, t7277, u4350, un2956, w9865, y5309, y6778</code></pre>
+<pre class="r"><code>if (load_webcam_online) {
+  t0 &lt;- Sys.time()
+  raw_biometrics &lt;- load_biometrics_set(biometrics_files)
+  cat(&quot;Biometrics files loaded:&quot;, length(biometrics_files),
+      sprintf(&quot;(%s rows, %.1f min)&quot;, format(nrow(raw_biometrics), big.mark = &quot;,&quot;),
+              as.numeric(difftime(Sys.time(), t0, units = &quot;mins&quot;))), &quot;\n&quot;)
+  cat(&quot;Biometrics participants:&quot;, paste(sort(unique(raw_biometrics$participant_id)), collapse = &quot;, &quot;), &quot;\n&quot;)
+} else {
+  cat(&quot;Biometrics files found :&quot;, length(biometrics_files), &quot;(not loaded)\n&quot;)
+}</code></pre>
+<pre><code>## Biometrics files found : 65 (not loaded)</code></pre>
 <hr />
 </div>
 <div id="helper-functions" class="section level2">
@@ -1795,20 +1851,20 @@ format_map &lt;- raw_task |&gt;
   )
 
 print(format_map)</code></pre>
-<pre><code>## # A tibble: 28 × 2
+<pre><code>## # A tibble: 63 × 2
 ##    participant_id data_version
 ##    &lt;chr&gt;          &lt;chr&gt;       
 ##  1 7280           v2_jul      
-##  2 a5687          v2_jul      
-##  3 b365           v2_jul      
-##  4 b9036          v2_jul      
-##  5 d0866          v2_jul      
-##  6 d9466          v2_jul      
-##  7 d9858          v2_jul      
-##  8 e5510          v2_jul      
-##  9 e9587          v2_jul      
-## 10 e9967          v2_jul      
-## # ℹ 18 more rows</code></pre>
+##  2 a4124          v2_jul      
+##  3 a5687          v2_jul      
+##  4 b365           v2_jul      
+##  5 b9036          v2_jul      
+##  6 c4471          v2_jul      
+##  7 d0866          v2_jul      
+##  8 d2903          v2_jul      
+##  9 d9466          v2_jul      
+## 10 d9858          v2_jul      
+## # ℹ 53 more rows</code></pre>
 <hr />
 </div>
 <div id="extract-psychopy-event-data" class="section level2">
@@ -1955,7 +2011,7 @@ stim_ratings &lt;- raw_task |&gt;
 
 cat(&quot;Rows:&quot;, nrow(clean_data), &quot;| Columns:&quot;, ncol(clean_data),
     &quot;| Participants:&quot;, n_distinct(clean_data$participant_id), &quot;\n&quot;)</code></pre>
-<pre><code>## Rows: 112 | Columns: 36 | Participants: 28</code></pre>
+<pre><code>## Rows: 252 | Columns: 36 | Participants: 63</code></pre>
 <hr />
 </div>
 <div id="label-biometrics-with-experimental-conditions" class="section level2">
@@ -1971,76 +2027,67 @@ and experiment start. We estimate this offset per participant from
 <code>time_since_recording_start</code> (logged by PsychoPy on the
 biometrics clock) and apply it to convert PsychoPy event times to the
 biometrics clock.</p>
-<pre class="r"><code># Per-participant clock offset: biometrics mono_time − PsychoPy internal clock
-# time_since_recording_start is logged by PsychoPy on the biometrics clock,
-# so offset = time_since_recording_start − thisRow.t ≈ 0.6 s per session.
-clock_offset &lt;- raw_task |&gt;
-  filter(!is.na(time_since_recording_start), !is.na(`thisRow.t`)) |&gt;
-  mutate(offset = as.numeric(time_since_recording_start) - as.numeric(`thisRow.t`)) |&gt;
-  filter(abs(offset) &lt; 10) |&gt;  # drop anomalous rows (e.g. computer sleep/wake)
-  group_by(participant_id) |&gt;
-  summarise(clock_offset_s = median(offset, na.rm = TRUE), .groups = &quot;drop&quot;)
+<pre class="r"><code>if (load_webcam_online) {
+  # Per-participant clock offset: biometrics mono_time − PsychoPy internal clock
+  # time_since_recording_start is logged by PsychoPy on the biometrics clock,
+  # so offset = time_since_recording_start − thisRow.t ≈ 0.6 s per session.
+  clock_offset &lt;- raw_task |&gt;
+    filter(!is.na(time_since_recording_start), !is.na(`thisRow.t`)) |&gt;
+    mutate(offset = as.numeric(time_since_recording_start) - as.numeric(`thisRow.t`)) |&gt;
+    filter(abs(offset) &lt; 10) |&gt;  # drop anomalous rows (e.g. computer sleep/wake)
+    group_by(participant_id) |&gt;
+    summarise(clock_offset_s = median(offset, na.rm = TRUE), .groups = &quot;drop&quot;)
 
-# Build event time windows, converting PsychoPy times to biometrics clock
-baseline_windows &lt;- raw_task |&gt;
-  filter(!is.na(`baseline.started`)) |&gt;
-  left_join(clock_offset, by = &quot;participant_id&quot;) |&gt;
-  transmute(participant_id, phase = &quot;baseline&quot;, condition = NA_character_, video_id = NA_character_,
-            start_bio = as.numeric(`baseline.started`) + clock_offset_s,
-            end_bio   = as.numeric(`baseline.stopped`)  + clock_offset_s)
+  # Build event time windows, converting PsychoPy times to biometrics clock
+  baseline_windows &lt;- raw_task |&gt;
+    filter(!is.na(`baseline.started`)) |&gt;
+    left_join(clock_offset, by = &quot;participant_id&quot;) |&gt;
+    transmute(participant_id, phase = &quot;baseline&quot;, condition = NA_character_, video_id = NA_character_,
+              start_bio = as.numeric(`baseline.started`) + clock_offset_s,
+              end_bio   = as.numeric(`baseline.stopped`)  + clock_offset_s)
 
-# Condition and video_id inferred from stim_path (the file path used to play the video),
-# which is populated on stimulus timing rows. Note: origional_video_id is on the
-# *rating* rows and identifies which specific stimulus the participant is rating —
-# it is not available on the timing rows used here.
-stimulus_windows &lt;- raw_task |&gt;
-  filter(!is.na(`stimuli.started`), !is.na(stim_path), stim_path != &quot;&quot;) |&gt;
-  left_join(clock_offset, by = &quot;participant_id&quot;) |&gt;
-  transmute(participant_id, phase = &quot;stimulus&quot;,
-            condition = case_when(
-              str_detect(stim_path, &quot;/P|/p&quot;) ~ &quot;positive&quot;,
-              str_detect(stim_path, &quot;/N|/n&quot;) ~ &quot;negative&quot;,
-              TRUE ~ NA_character_
-            ),
-            video_id  = str_remove(basename(stim_path), &quot;\\.[^.]+$&quot;),
-            start_bio = as.numeric(`stimuli.started`) + clock_offset_s,
-            end_bio   = as.numeric(`stimuli.stopped`)  + clock_offset_s)
+  # Condition and video_id inferred from stim_path (the file path used to play the video),
+  # which is populated on stimulus timing rows. Note: origional_video_id is on the
+  # *rating* rows and identifies which specific stimulus the participant is rating —
+  # it is not available on the timing rows used here.
+  stimulus_windows &lt;- raw_task |&gt;
+    filter(!is.na(`stimuli.started`), !is.na(stim_path), stim_path != &quot;&quot;) |&gt;
+    left_join(clock_offset, by = &quot;participant_id&quot;) |&gt;
+    transmute(participant_id, phase = &quot;stimulus&quot;,
+              condition = case_when(
+                str_detect(stim_path, &quot;/P|/p&quot;) ~ &quot;positive&quot;,
+                str_detect(stim_path, &quot;/N|/n&quot;) ~ &quot;negative&quot;,
+                TRUE ~ NA_character_
+              ),
+              video_id  = str_remove(basename(stim_path), &quot;\\.[^.]+$&quot;),
+              start_bio = as.numeric(`stimuli.started`) + clock_offset_s,
+              end_bio   = as.numeric(`stimuli.stopped`)  + clock_offset_s)
 
-recovery_windows &lt;- raw_task |&gt;
-  filter(!is.na(`stim_recovery.started`)) |&gt;
-  left_join(clock_offset, by = &quot;participant_id&quot;) |&gt;
-  transmute(participant_id, phase = &quot;recovery&quot;, condition, video_id = NA_character_,
-            start_bio = as.numeric(`stim_recovery.started`) + clock_offset_s,
-            end_bio   = as.numeric(`stim_recovery.stopped`)  + clock_offset_s)
+  recovery_windows &lt;- raw_task |&gt;
+    filter(!is.na(`stim_recovery.started`)) |&gt;
+    left_join(clock_offset, by = &quot;participant_id&quot;) |&gt;
+    transmute(participant_id, phase = &quot;recovery&quot;, condition, video_id = NA_character_,
+              start_bio = as.numeric(`stim_recovery.started`) + clock_offset_s,
+              end_bio   = as.numeric(`stim_recovery.stopped`)  + clock_offset_s)
 
-event_windows &lt;- bind_rows(baseline_windows, stimulus_windows, recovery_windows) |&gt;
-  filter(!is.na(start_bio), !is.na(end_bio))
+  event_windows &lt;- bind_rows(baseline_windows, stimulus_windows, recovery_windows) |&gt;
+    filter(!is.na(start_bio), !is.na(end_bio))
 
-# Range-join: label each biometrics sample with the phase its mono_time falls in.
-# Samples during rating screens / instructions have no matching window and are dropped.
-raw_biometrics_labelled &lt;- raw_biometrics |&gt;
-  mutate(mono_time = as.numeric(mono_time)) |&gt;
-  left_join(event_windows,
-            by = join_by(participant_id, between(mono_time, start_bio, end_bio))) |&gt;
-  select(-start_bio, -end_bio) |&gt;
-  filter(!is.na(phase)) |&gt;
-  relocate(participant_id, phase, condition, video_id)
+  # Range-join: label each biometrics sample with the phase its mono_time falls in.
+  # Samples during rating screens / instructions have no matching window and are dropped.
+  raw_biometrics_labelled &lt;- raw_biometrics |&gt;
+    mutate(mono_time = as.numeric(mono_time)) |&gt;
+    left_join(event_windows,
+              by = join_by(participant_id, between(mono_time, start_bio, end_bio))) |&gt;
+    select(-start_bio, -end_bio) |&gt;
+    filter(!is.na(phase)) |&gt;
+    relocate(participant_id, phase, condition, video_id)
 
-count(raw_biometrics_labelled, participant_id, phase, condition)</code></pre>
-<pre><code>## # A tibble: 25 × 4
-##    participant_id phase    condition     n
-##    &lt;chr&gt;          &lt;chr&gt;    &lt;chr&gt;     &lt;int&gt;
-##  1 e5510          baseline &lt;NA&gt;       5400
-##  2 e5510          recovery negative   5399
-##  3 e5510          recovery positive   5399
-##  4 e5510          stimulus negative   5158
-##  5 e5510          stimulus positive   5400
-##  6 e9967          baseline &lt;NA&gt;       5399
-##  7 e9967          recovery negative   5399
-##  8 e9967          recovery positive   5400
-##  9 e9967          stimulus negative   5160
-## 10 e9967          stimulus positive   5398
-## # ℹ 15 more rows</code></pre>
+  print(count(raw_biometrics_labelled, participant_id, phase, condition))
+} else {
+  cat(&quot;Skipped: LOAD_WEBCAM_ONLINE = FALSE\n&quot;)
+}</code></pre>
+<pre><code>## Skipped: LOAD_WEBCAM_ONLINE = FALSE</code></pre>
 <hr />
 </div>
 <div id="reshape-to-long-format-with-unified-condition-labels" class="section level2">
@@ -2052,19 +2099,21 @@ factor.</p>
                  &quot;positive_induction&quot;, &quot;post_positive_induction_recovery&quot;)
 
 # --- Biometrics: merge phase + condition into single label ---
-raw_biometrics_labelled &lt;- raw_biometrics_labelled |&gt;
-  mutate(
-    condition = factor(case_when(
-      phase == &quot;baseline&quot;                            ~ &quot;baseline&quot;,
-      phase == &quot;stimulus&quot; &amp; condition == &quot;negative&quot;  ~ &quot;negative_induction&quot;,
-      phase == &quot;recovery&quot; &amp; condition == &quot;negative&quot;  ~ &quot;post_negative_induction_recovery&quot;,
-      phase == &quot;stimulus&quot; &amp; condition == &quot;positive&quot;  ~ &quot;positive_induction&quot;,
-      phase == &quot;recovery&quot; &amp; condition == &quot;positive&quot;  ~ &quot;post_positive_induction_recovery&quot;,
-      TRUE ~ NA_character_
-    ), levels = cond_levels)
-  ) |&gt;
-  select(-phase) |&gt;
-  relocate(participant_id, condition, video_id)
+if (load_webcam_online) {
+  raw_biometrics_labelled &lt;- raw_biometrics_labelled |&gt;
+    mutate(
+      condition = factor(case_when(
+        phase == &quot;baseline&quot;                            ~ &quot;baseline&quot;,
+        phase == &quot;stimulus&quot; &amp; condition == &quot;negative&quot;  ~ &quot;negative_induction&quot;,
+        phase == &quot;recovery&quot; &amp; condition == &quot;negative&quot;  ~ &quot;post_negative_induction_recovery&quot;,
+        phase == &quot;stimulus&quot; &amp; condition == &quot;positive&quot;  ~ &quot;positive_induction&quot;,
+        phase == &quot;recovery&quot; &amp; condition == &quot;positive&quot;  ~ &quot;post_positive_induction_recovery&quot;,
+        TRUE ~ NA_character_
+      ), levels = cond_levels)
+    ) |&gt;
+    select(-phase) |&gt;
+    relocate(participant_id, condition, video_id)
+}
 
 # --- Task data: pivot to long format ---
 # block_start_valence/arousal = state rating at the START of the block (baseline only:
@@ -2142,11 +2191,11 @@ cat(&quot;Task rows by condition:\n&quot;)</code></pre>
 <pre><code>## # A tibble: 5 × 2
 ##   condition                            n
 ##   &lt;fct&gt;                            &lt;int&gt;
-## 1 baseline                            28
-## 2 negative_induction                  56
-## 3 post_negative_induction_recovery    28
-## 4 positive_induction                  56
-## 5 post_positive_induction_recovery    28</code></pre>
+## 1 baseline                            63
+## 2 negative_induction                 126
+## 3 post_negative_induction_recovery    63
+## 4 positive_induction                 126
+## 5 post_positive_induction_recovery    63</code></pre>
 <hr />
 </div>
 <div id="quality-checks" class="section level2">
@@ -2170,55 +2219,55 @@ cat(&quot;Task rows by condition:\n&quot;)</code></pre>
 <tbody>
 <tr class="odd">
 <td align="left">block_start_valence</td>
-<td align="right">168</td>
+<td align="right">378</td>
 </tr>
 <tr class="even">
 <td align="left">block_start_arousal</td>
-<td align="right">168</td>
+<td align="right">378</td>
 </tr>
 <tr class="odd">
 <td align="left">trigger_name</td>
-<td align="right">85</td>
+<td align="right">190</td>
 </tr>
 <tr class="even">
 <td align="left">video_id</td>
-<td align="right">84</td>
+<td align="right">189</td>
 </tr>
 <tr class="odd">
 <td align="left">stim_valence</td>
-<td align="right">84</td>
+<td align="right">189</td>
 </tr>
 <tr class="even">
 <td align="left">stim_valence_rt</td>
-<td align="right">84</td>
+<td align="right">189</td>
 </tr>
 <tr class="odd">
 <td align="left">stim_arousal</td>
-<td align="right">84</td>
+<td align="right">189</td>
 </tr>
 <tr class="even">
 <td align="left">stim_arousal_rt</td>
-<td align="right">84</td>
+<td align="right">189</td>
 </tr>
 <tr class="odd">
 <td align="left">stim_approach</td>
-<td align="right">84</td>
+<td align="right">189</td>
 </tr>
 <tr class="even">
 <td align="left">stim_approach_rt</td>
-<td align="right">84</td>
+<td align="right">189</td>
 </tr>
 <tr class="odd">
 <td align="left">stim_emotion_label</td>
-<td align="right">84</td>
+<td align="right">189</td>
 </tr>
 <tr class="even">
 <td align="left">stim_emotion_intensity</td>
-<td align="right">84</td>
+<td align="right">189</td>
 </tr>
 <tr class="odd">
 <td align="left">stim_emotion_intensity_rt</td>
-<td align="right">84</td>
+<td align="right">189</td>
 </tr>
 </tbody>
 </table>
@@ -2235,15 +2284,15 @@ cat(&quot;Task rows by condition:\n&quot;)</code></pre>
     .groups = &quot;drop&quot;
   ) |&gt;
   kable(digits = 2, caption = &quot;Mean ratings by condition and experiment version&quot;)</code></pre>
-<table>
+<table style="width:100%;">
 <caption>Mean ratings by condition and experiment version</caption>
 <colgroup>
 <col width="12%" />
 <col width="31%" />
-<col width="2%" />
-<col width="18%" />
-<col width="18%" />
+<col width="3%" />
 <col width="17%" />
+<col width="17%" />
+<col width="16%" />
 </colgroup>
 <thead>
 <tr class="header">
@@ -2299,41 +2348,41 @@ cat(&quot;Task rows by condition:\n&quot;)</code></pre>
 <tr class="even">
 <td align="left">v2_jul</td>
 <td align="left">baseline</td>
-<td align="right">26</td>
-<td align="right">4.31</td>
-<td align="right">3.77</td>
+<td align="right">61</td>
+<td align="right">4.51</td>
+<td align="right">3.74</td>
 <td align="right">NaN</td>
 </tr>
 <tr class="odd">
 <td align="left">v2_jul</td>
 <td align="left">negative_induction</td>
-<td align="right">52</td>
-<td align="right">2.31</td>
-<td align="right">4.85</td>
-<td align="right">2.02</td>
+<td align="right">122</td>
+<td align="right">2.33</td>
+<td align="right">4.72</td>
+<td align="right">2.06</td>
 </tr>
 <tr class="even">
 <td align="left">v2_jul</td>
 <td align="left">post_negative_induction_recovery</td>
-<td align="right">26</td>
-<td align="right">3.58</td>
-<td align="right">3.92</td>
+<td align="right">61</td>
+<td align="right">3.70</td>
+<td align="right">3.95</td>
 <td align="right">NaN</td>
 </tr>
 <tr class="odd">
 <td align="left">v2_jul</td>
 <td align="left">positive_induction</td>
-<td align="right">52</td>
-<td align="right">5.23</td>
-<td align="right">4.42</td>
-<td align="right">5.27</td>
+<td align="right">122</td>
+<td align="right">5.36</td>
+<td align="right">4.20</td>
+<td align="right">5.49</td>
 </tr>
 <tr class="even">
 <td align="left">v2_jul</td>
 <td align="left">post_positive_induction_recovery</td>
-<td align="right">26</td>
-<td align="right">4.42</td>
-<td align="right">3.50</td>
+<td align="right">61</td>
+<td align="right">4.59</td>
+<td align="right">3.51</td>
 <td align="right">NaN</td>
 </tr>
 </tbody>
@@ -2348,15 +2397,18 @@ cat(&quot;Task rows by condition:\n&quot;)</code></pre>
 # Drop internal bookkeeping columns before saving
 clean_data_long &lt;- select(clean_data_long, -data_version)
 
-write_csv(clean_data_long,          file.path(clean_data_dir, &quot;biosignals2_selfreport_ratings.csv&quot;))
-write_csv(raw_biometrics_labelled,  file.path(clean_data_dir, &quot;biosignals2_webcambiometrics_online.csv&quot;))
-
+write_csv(clean_data_long, file.path(clean_data_dir, &quot;biosignals2_selfreport_ratings.csv&quot;))
 cat(&quot;Saved to:&quot;, clean_data_dir, &quot;\n&quot;)</code></pre>
-<pre><code>## Saved to: C:/Users/carme/Box/Project_Biosignals_study_2/3_Data/clean_combined_data/psychopy</code></pre>
+<pre><code>## Saved to: C:/Users/carme/Box/Project_Biosignals_study_2/3_Data/clean_combined_data/temp</code></pre>
 <pre class="r"><code>cat(&quot;  biosignals2_selfreport_ratings.csv —&quot;, nrow(clean_data_long), &quot;rows\n&quot;)</code></pre>
-<pre><code>##   biosignals2_selfreport_ratings.csv — 196 rows</code></pre>
-<pre class="r"><code>cat(&quot;  biosignals2_webcambiometrics_online.csv   —&quot;, nrow(raw_biometrics_labelled), &quot;rows\n&quot;)</code></pre>
-<pre><code>##   biosignals2_webcambiometrics_online.csv   — 133788 rows</code></pre>
+<pre><code>##   biosignals2_selfreport_ratings.csv — 441 rows</code></pre>
+<pre class="r"><code>if (load_webcam_online) {
+  write_csv(raw_biometrics_labelled, file.path(clean_data_dir, &quot;biosignals2_webcambiometrics_online.csv&quot;))
+  cat(&quot;  biosignals2_webcambiometrics_online.csv   —&quot;, nrow(raw_biometrics_labelled), &quot;rows\n&quot;)
+} else {
+  cat(&quot;  biosignals2_webcambiometrics_online.csv   — not rewritten (LOAD_WEBCAM_ONLINE = FALSE)\n&quot;)
+}</code></pre>
+<pre><code>##   biosignals2_webcambiometrics_online.csv   — not rewritten (LOAD_WEBCAM_ONLINE = FALSE)</code></pre>
 <hr />
 </div>
 <div id="session-info" class="section level2">

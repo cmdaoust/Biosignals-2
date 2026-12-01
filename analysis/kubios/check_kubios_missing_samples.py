@@ -21,8 +21,11 @@ BEAT COVERAGE (when the input's folder has a Kubios_Samples.csv, i.e. the FaceRe
 for each participant, <pid>_facereader_beats_kubios.txt (written by 002_create_kubios_samples_video.py)
 is compared with that file's row in Kubios_Samples.csv: first beat, last beat, and where each sample
 ends. A sample that ends after the last beat is flagged "ENDS AFTER LAST BEAT" - Kubios returns an empty
-sample when its window runs past the data. Also printed: the first beat time, because if Kubios starts
-its time axis at the first beat (see the !! note in 002), every window is shifted later by that amount.
+sample when its window runs past the data. Also printed: the first beat time. Kubios starts its time
+axis at the first beat (checked 16 Nov 2026, see TIME ORIGIN in 002), so a current beat file (002 with
+--origin first-beat, the default) starts at 0 s. A beat file whose first beat is later than 0 s comes
+from an old 002 run (--origin video): its Kubios windows were analysed later than intended by that
+amount, so rerun 002 and redo that participant in Kubios.
 Written to <input name>_beat_coverage.csv. Turn off with --no-beats.
 
 Usage (from the repo):
@@ -355,7 +358,7 @@ def main():
         print(f"  Empty although the beats cover the window: {', '.join(other)}")
     if late_ok:
         print(f"  End after the last beat but NOT empty in Kubios: {', '.join(late_ok)}")
-    # second explanation: Kubios starts its axis at the first beat -> window end + first beat > last beat
+    # second explanation: old beat file (first beat > 0) -> Kubios analysed window end + first beat
     shifted = []
     for (p, smp) in sorted(missing):
         r = next((c for c in cov if c["participant_id"] == p), None)
@@ -363,12 +366,14 @@ def main():
         if g != "" and r["first_beat_s"] != "" and g <= 0 < g + r["first_beat_s"]:
             shifted.append(f"{p} {smp}")
     if missing:
-        print(f"  ...of the rest, would end after the last beat if Kubios starts at the first beat: "
+        print(f"  ...of the rest, explained by an old beat file (Kubios counts from its first beat): "
               f"{len(shifted)}{(' (' + ', '.join(shifted) + ')') if shifted else ''}")
-    firsts = [c["first_beat_s"] for c in cov if c["first_beat_s"] != ""]
-    if firsts:
-        print(f"  First beat: median {sorted(firsts)[len(firsts) // 2]:.1f} s (range {min(firsts):.1f}-{max(firsts):.1f}). "
-              "If Kubios starts its time axis at the first beat, windows shift later by this much (see 002's !! note).")
+    old = [f'{c["participant_id"]} ({c["first_beat_s"]:.1f} s)' for c in cov
+           if c["first_beat_s"] != "" and c["first_beat_s"] > 0.001]
+    if old:
+        print(f"  OLD beat files (first beat not at 0 s, so made before 16 Nov with --origin video): {', '.join(old)}.\n"
+              "  Kubios counts from the first beat, so their windows were analysed later by that amount: "
+              "rerun 002, then redo them in Kubios.")
 
     cov_out = stem + "_beat_coverage.csv"
     with open(cov_out, "w", newline="", encoding="utf-8") as f:

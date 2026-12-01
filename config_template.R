@@ -18,6 +18,7 @@ PHYSIOLOGY_EXPORTS_DIR <- file.path(PHYSIOLOGY_ROOT, "exports")                 
 # What analyses should use.
 RAW_PHYSIOLOGY_DIR        <- PHYSIOLOGY_TRIMMED_DIR
 PSYCHOPY_DATA_DIR         <- file.path(SERVER_ROOT, "raw_psychopy")
+LOAD_WEBCAM_ONLINE        <- FALSE  # 01_data_cleaning: also load + label the raw _biometrics.csv files (slow; only pilots get labelled at present)
 RAW_QUESTIONNAIRE_DIR     <- file.path(SERVER_ROOT, "raw_questionnaire")
 PARTICIPANT_STATUS_PATH   <- file.path(SERVER_ROOT, "participant_status.csv")  # pilot/test/excluded list (Box, not git)
 COMBINED_DATA_DIR         <- file.path(SERVER_ROOT, "clean_combined_data")
@@ -44,7 +45,8 @@ VIDEO_BOX_DIR             <- file.path(SERVER_ROOT, "video")   # Box
 # Where <id>_frame_timestamps.csv is looked for, in this order (first match wins;
 # the copies are identical). Box first, so the external drive isn't needed.
 FRAME_TIMESTAMP_DIRS      <- c(VIDEO_BOX_DIR, VIDEO_EXTERNAL_DIR, WEBCAM_PNG_EXTERNAL_DIR)
-LEDALAB_RESULTS_DIR       <- file.path(SERVER_ROOT, "ledalab")
+LEDALAB_RESULTS_DIR       <- file.path(SERVER_ROOT, "ledalab", "cda")   # CDA results (run_ledalab_batch_cda.m)
+LEDALAB_DDA_DIR           <- file.path(SERVER_ROOT, "ledalab", "dda")   # DDA results (run_ledalab_batch_dda.m)
 # Ledalab input: EDA-only .mat files prepared for Ledalab
 LEDALAB_INPUT_DIR         <- file.path(SERVER_ROOT, "ledalab", "input")
 

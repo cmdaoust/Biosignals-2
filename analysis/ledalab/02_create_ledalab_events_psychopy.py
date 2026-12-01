@@ -92,6 +92,12 @@ ACQ_SUFFIX = '_physiology_trimmed.acq'
 # second or two into the file. On an untrimmed session it is several minutes in.
 MAX_BASELINE_ONSET_S = 30.0
 
+# Override for recordings that ARE trimmed, just loosely (baseline a bit over the
+# limit above). Participants listed here get a warning instead of a rejection for
+# the late-baseline check ONLY — missing conditions and conditions-before-baseline
+# still reject. Check the file by eye before adding someone. IDs ignore case.
+ALLOW_LATE_BASELINE = []   # e.g. ['r4598']
+
 EXPECTED_CONDITIONS = ['baseline', 'neg_induction', 'neg_recovery',
                        'pos_induction', 'pos_recovery']
 
@@ -152,7 +158,7 @@ def find_baseline_onset(acq_path, threshold=0.5, min_dur_s=1.0):
     raise ValueError(f'No baseline trigger event found in {acq_path}')
 
 
-def validate_trimmed(rows):
+def validate_trimmed(rows, allow_late_baseline=False):
     """Return a list of reasons these BIOPAC-referenced onsets look wrong.
 
     Mirrors the check in 01_create_ledalab_events_biopac.py. The baseline row
@@ -170,9 +176,12 @@ def validate_trimmed(rows):
 
     baseline = by_condition['baseline']
     if baseline > MAX_BASELINE_ONSET_S:
-        problems.append(
-            'baseline anchor at %.1fs (expected < %.0fs) — the .acq looks like an '
-            'untrimmed recording' % (baseline, MAX_BASELINE_ONSET_S))
+        msg = ('baseline anchor at %.1fs (expected < %.0fs) — the .acq looks like an '
+               'untrimmed recording' % (baseline, MAX_BASELINE_ONSET_S))
+        if allow_late_baseline:
+            print('  ⚠  OVERRIDE (ALLOW_LATE_BASELINE): %s — written anyway' % msg)
+        else:
+            problems.append(msg)
 
     early = {c: t for c, t in by_condition.items() if c != 'baseline' and t < baseline}
     if early:
@@ -255,6 +264,7 @@ def save_nid_map(nid_map, filepath):
 # ── MAIN ──────────────────────────────────────────────────────────────────────
 
 def main():
+    allow_late = {str(p).strip().lower() for p in ALLOW_LATE_BASELINE}
     csv_files = sorted(
         f for f in glob.glob(os.path.join(PSYCHOPY_DATA_DIR, '*.csv'))
         if not any(os.path.basename(f).endswith(s) for s in EXCLUDE_SUFFIXES)
@@ -329,12 +339,14 @@ def main():
         # Apply clock offset to all events
         rows = [(name, t + offset) for name, t in psychopy_rows]
 
-        problems = validate_trimmed(rows)
+        problems = validate_trimmed(rows, allow_late_baseline=pid in allow_late)
         if problems:
             print(f'  ✗ REJECTED — {pid} does not look like trimmed data:')
             for p in problems:
                 print(f'      - {p}')
             print('    No event file written for this participant.')
+            if not any('missing' in p or 'before baseline' in p for p in problems):
+                print(f'    If the file is trimmed, just loosely, add \'{pid}\' to ALLOW_LATE_BASELINE.')
             rejected[pid] = problems
             continue
 

@@ -42,7 +42,8 @@ VIDEO_EXTERNAL_DIR        = '';  % not on the HPC; external hard drive (not Box)
 WEBCAM_BIOMETRICS_REPO    = '';  % not on the HPC
 % Webcam, older sessions recorded straight to AVI (<id>_frame_timestamps.csv, <id>_recording.avi)
 VIDEO_BOX_DIR             = fullfile(SERVER_ROOT, 'video');   % Box
-LEDALAB_RESULTS_DIR       = fullfile(SERVER_ROOT, 'ledalab');
+LEDALAB_RESULTS_DIR       = fullfile(SERVER_ROOT, 'ledalab', 'cda');   % CDA results (run_ledalab_batch_cda.m)
+LEDALAB_DDA_DIR           = fullfile(SERVER_ROOT, 'ledalab', 'dda');   % DDA results (run_ledalab_batch_dda.m)
 % Ledalab input: EDA-only .mat files prepared for Ledalab
 LEDALAB_INPUT_DIR         = fullfile(SERVER_ROOT, 'ledalab', 'input');
 

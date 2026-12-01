@@ -124,7 +124,8 @@ Biosignals-2/
 │   │   ├── 01_create_ledalab_events_biopac.py   # Generate Ledalab epoch files from BIOPAC triggers
 │   │   ├── 02_create_ledalab_events_psychopy.py # Generate Ledalab epoch files from PsychoPy data (preferred)
 │   │   ├── 03_compare_ledalab_events.py         # Compare BIOPAC vs PsychoPy onset times to verify channel mapping
-│   │   ├── run_ledalab_batch.m  # Run Ledalab CDA analysis in MATLAB (batch)
+│   │   ├── run_ledalab_batch_cda.m  # Run Ledalab CDA analysis in MATLAB (batch) -> ledalab/cda/
+│   │   ├── run_ledalab_batch_dda.m  # Same with DDA -> ledalab/dda/
 │   │   └── inspect_data.py      # Utility: inspect EDA data
 │   ├── video/                   # Webcam video pipeline: PNG frames -> videos -> event onsets ->
 │   │                            #   webcam heart rate (rPPG) -> HRV vs ECG. Run in number order.
@@ -193,7 +194,7 @@ EDA is analysed using **Ledalab** (MATLAB toolbox, continuous decomposition anal
 1. `analysis/ledalab/01_create_ledalab_events_biopac.py` — reads BIOPAC .acq files directly and writes Ledalab event files (BIOPAC-derived timing). Channel names correctly reflect condition polarity (P=positive, N=negative); see script header for verified mapping.
 2. `analysis/ledalab/02_create_ledalab_events_psychopy.py` — reads PsychoPy CSVs + BIOPAC (for clock alignment) and writes Ledalab event files (PsychoPy-derived timing; just for reference, not to be used in futher analyses).
 3. `analysis/ledalab/03_compare_ledalab_events.py` — compares BIOPAC vs PsychoPy onset times; use to verify the BIOPAC channel mapping is correct before running Ledalab.
-4. `analysis/ledalab/run_ledalab_batch.m` — runs Ledalab CDA in MATLAB, exports results to Box/ledalab/
+4. `analysis/ledalab/run_ledalab_batch_cda.m` — runs Ledalab CDA in MATLAB, exports results to Box/ledalab/cda/ (`run_ledalab_batch_dda.m`: DDA → Box/ledalab/dda/)
 5. `analysis/04_analyse_ledalab_scr.Rmd` — statistical analysis of Ledalab output in R
 
 Scripts 1–2 write to `event_onsets/blocks/`

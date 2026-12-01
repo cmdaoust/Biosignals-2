@@ -1,7 +1,9 @@
-% run_ledalab_batch.m
-% ====================
+% run_ledalab_batch_cda.m
+% ========================
 % Ledalab batch CDA analysis for all participants, with the block event markers
 % loaded, so Ledalab exports both the SCR list AND the event-related (ERA) results.
+% Results go to ledalab/cda/ (DDA: run_ledalab_batch_dda.m -> ledalab/dda/). Renamed from
+% run_ledalab_batch.m on 1 Dec 2026, when results moved from ledalab/ to ledalab/cda/.
 %
 % Derived from pilot analysis of participant 001 (Ledalab v3.49):
 %   CDA tau       : [2.069, 3.191]  (optimised Bateman function parameters)
@@ -64,7 +66,7 @@
 % Usage
 % -----
 %   From the Matlab command window or as a batch job:
-%     run('/path/to/run_ledalab_batch.m')
+%     run('/path/to/run_ledalab_batch_cda.m')
 %   First time: set ONLY_PIDS = {'s1250'} (someone with an older ERA file) and REDO_PIDS
 %   = {'s1250'}, and compare the new _era.txt with the old one before running everyone.
 
@@ -72,7 +74,7 @@
 
 LEDALAB_PATH = 'C:/Program Files/MATLAB/R2026a/ledalab-349/';
 RAW_DIR      = 'C:/Users/carme/Box/Project_Biosignals_study_2/3_Data/ledalab/input/';   % raw BIOPAC exports (read only)
-OUT_DIR      = 'C:/Users/carme/Box/Project_Biosignals_study_2/3_Data/ledalab/';
+OUT_DIR      = 'C:/Users/carme/Box/Project_Biosignals_study_2/3_Data/ledalab/cda/';   % DDA results go to ledalab/dda/
 EVENTS_DIR   = 'C:/Users/carme/Box/Project_Biosignals_study_2/3_Data/event_onsets/blocks/';
 % Event files: <id>_events_blocks_biopac_ledalab.txt (time, nid) from
 % ledalab/01_create_ledalab_events_biopac.py, and the nid -> block name legend:
@@ -93,7 +95,7 @@ AMP_THRESHOLD  = 0.05;
 % Participants to analyse again even though OUT_DIR already has their results
 % (any case, e.g. {'k6294', 'S9686'}), or REDO_ALL = true for everyone. Old outputs
 % are overwritten.
-REDO_PIDS = {'i4155','s0943'};   % still had ERA files from the old (GUI) method
+REDO_PIDS = {};   % still had ERA files from the old (GUI) method
 REDO_ALL  = false;
 
 % Run only these participants (any case); {} = everyone.
@@ -387,7 +389,7 @@ function [ok, why, n_ev] = build_leda_file(raw_path, ev_path, nid_map, out_path)
     fileinfo.version = 3.49;
     fileinfo.date    = clock;
     [~, rn, re] = fileparts(raw_path); [~, en, ee] = fileparts(ev_path);
-    fileinfo.log = {sprintf('%s: built by run_ledalab_batch.m from %s and %s', ...
+    fileinfo.log = {sprintf('%s: built by run_ledalab_batch_cda.m from %s and %s', ...
                     char(datetime('now', 'Format', 'HH:mm:ss')), [rn re], [en ee])};
 
     save(out_path, 'fileinfo', 'data', '-v7');

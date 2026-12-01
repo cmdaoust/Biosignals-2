@@ -35,7 +35,7 @@
 
 # ============================ SETTINGS ========================================
 
-MODE      <- "send"          # "dry_run" = list only | "draft" = Outlook Drafts | "send"
+MODE      <- "draft"          # "dry_run" = list only | "draft" = Outlook Drafts | "send"
 TEST_MODE <- FALSE           # TRUE = email goes to TEST_RECIPIENT instead. Set FALSE once checked.
 TEST_RECIPIENT <- "c.m.daoust@sussex.ac.uk"
 SEND_FROM <- "c.m.daoust@sussex.ac.uk"   # Outlook account to send from ("" = default)

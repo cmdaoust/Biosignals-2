@@ -8,6 +8,9 @@ output:
     toc_float: true
     code_folding: hide
     self_contained: true
+editor_options: 
+  markdown: 
+    wrap: 72
 ---
 
 ```{r setup, include = FALSE}
@@ -21,7 +24,7 @@ output:
 #
 # It only READS outputs that other scripts already make. Run these first:
 #   01_data_cleaning.Rmd             -> clean_combined_data/temp/biosignals2_selfreport_ratings.csv
-#   Ledalab (ledalab/run_ledalab_batch.m, with block events) -> ledalab/<id>_era.txt
+#   Ledalab (ledalab/run_ledalab_batch_cda.m, with block events) -> ledalab/cda/<id>_era.txt
 #   Kubios on the ECG                -> kubios/<id>_*_hrv.csv or KubiosHRVresults*.csv
 #   kubios/002_create_kubios_samples_video.py, then Kubios on <id>_facereader_beats_kubios.txt
 #                                    -> facereader/Kubios_Samples.csv + the FaceReader Kubios report
@@ -205,17 +208,23 @@ ratings <- safely_load({
 
 ```{r load-scr}
 # Ledalab continuous decomposition (CDA), one value per block, read straight from Ledalab's
-# event-related (ERA) export: ledalab/<id>_era.txt (response window 0–180 s, threshold 0.05 µS).
+# event-related (ERA) export: ledalab/cda/<id>_era.txt (response window 0–180 s, threshold 0.05 µS).
 #   CDA.SCR   = mean phasic driver in the window (primary measure)
 #   CDA.nSCR  = number of SCRs in the window
 #   CDA.Tonic = mean tonic level in the window
+#   CDA.PhasicMax = maximum phasic driver in the window
+#   CDA.AmpMean   = CDA.AmpSum / CDA.nSCR: mean amplitude of the SCRs in the window
+#                   (computed here, not a Ledalab column; NA for a block with no SCRs, as the
+#                   mean amplitude of zero responses is undefined - so those blocks drop out)
 # Event numbers -> blocks via event_onsets/blocks/nid_map_biopac_ledalab.txt (the BIOPAC events
 # imported into Ledalab). Read directly, so 05 doesn't need re-knitting first. A participant with
 # several ERA files (e.g. different capitalisation) uses the newest; empty or unreadable files
 # are skipped and listed.
 SCR_MEASURES <- c(`SCR: mean phasic driver (µS)` = "CDA.SCR",
                   `SCR: count (n)`              = "CDA.nSCR",
-                  `SCR: tonic level (µS)`       = "CDA.Tonic")
+                  `SCR: tonic level (µS)`       = "CDA.Tonic",
+                  `SCR: phasic max (µS)`        = "CDA.PhasicMax",
+                  `SCR: mean amplitude (µS)`    = "CDA.AmpMean")
 scr_notes <- character(0)
 scr <- safely_load({
   era <- list.files(LEDALAB_RESULTS_DIR, pattern = "_era\\.txt$", full.names = TRUE, ignore.case = TRUE)
@@ -236,7 +245,10 @@ scr <- safely_load({
     names(e)[tolower(names(e)) == "event.nid"] <- "nid"
     if (!"nid" %in% names(e)) { scr_notes <<- c(scr_notes, paste(files$pid[k], "– ERA file has no Event.NID column")); return(tibble()) }
     # keep only the columns used (other columns, e.g. Event.Name, differ in type between files)
-    e |> select(nid, any_of(unname(SCR_MEASURES))) |> mutate(nid = as.integer(nid), pid = files$pid[k]) |>
+    e <- e |> select(nid, any_of(c(unname(SCR_MEASURES), "CDA.AmpSum")))
+    if (all(c("CDA.AmpSum", "CDA.nSCR") %in% names(e)))
+      e <- e |> mutate(CDA.AmpMean = ifelse(CDA.nSCR > 0, CDA.AmpSum / CDA.nSCR, NA_real_))
+    e |> mutate(nid = as.integer(nid), pid = files$pid[k]) |>
       left_join(nid, by = "nid") |> mutate(block = to_block(condition))
   }) |>
     filter(!is.na(block)) |>
@@ -271,10 +283,19 @@ read_kubios_report <- function(f) {
     x <- if (is.na(i)) rep(NA_real_, n) else num(kub_blank(str_trim(str_split(L[i], ",")[[1]][-1])))
     length(x) <- n; x
   }
+  # Frequency-domain rows have two values per sample (FFT spectrum, AR spectrum): take the FFT one.
+  # Anchored at the start of the line so "LF (ms^2):" doesn't match "VLF (ms^2):".
+  val_fft <- function(pattern) {
+    i <- which(str_detect(L, pattern))[1]
+    if (is.na(i)) return(rep(NA_real_, n))
+    x <- str_trim(str_split(L[i], ",")[[1]][-1])
+    x <- num(x[seq(1, length(x), by = 2)]); length(x) <- n; x
+  }
   tibble(pid = norm_pid(str_extract(basename(f), "^[^_]+")), stream = kubios_stream(f),
          block = to_block(labels), n_beats = val(fixed("Beats total:")),
          HR = val(fixed("Mean HR (beats/min):")), RMSSD = val(fixed("RMSSD (ms):")),
          SDNN = val(fixed("SDNN (ms):")),
+         LF = val_fft(regex("^\\s*LF \\(ms\\^2\\):")), HF = val_fft(regex("^\\s*HF \\(ms\\^2\\):")),
          corrected = val(regex("^\\s*(Beats?|Artefacts?|Artifacts?) corrected", ignore_case = TRUE)),
          mtime = file.mtime(f), from = "report", file = basename(f))
 }
@@ -297,7 +318,9 @@ read_kubios_batch <- function(f) {
   map_dfr(seq_along(BLOCKS), function(i) tibble(
     pid = norm_pid(str_extract(fname, "^[^_.]+")), stream = kubios_stream(fname),
     block = BLOCKS[i], n_beats = NA_real_, HR = col(i, "^Mean HR"), RMSSD = col(i, "^RMSSD"),
-    SDNN = col(i, "^SDNN"), corrected = col(i, "^(Beats?|Artefacts?|Artifacts?) corrected"),
+    SDNN = col(i, "^SDNN"),
+    LF = col(i, "^LF[ _]?pow[ _]?FFT.*ms"), HF = col(i, "^HF[ _]?pow[ _]?FFT.*ms"),
+    corrected = col(i, "^(Beats?|Artefacts?|Artifacts?) corrected"),
     mtime = file.mtime(f), from = "batch", file = basename(f)))
 }
 
@@ -322,6 +345,10 @@ kubios <- safely_load({
   src <- k |> distinct(pid, stream, from, file) |> arrange(stream, pid)
   cat("Kubios files used:\n", paste0("  ", src$stream, "  ", src$pid, "  ", src$from, ": ", src$file, "\n"),
       sep = "", file = stderr())   # to the R console / knit log, not the HTML
+  # LF/HF column names in batch files differ between Kubios versions: say so if they weren't found
+  no_freq <- k |> group_by(pid, stream, file) |> filter(all(is.na(LF)), all(is.na(HF))) |> ungroup() |> distinct(pid, stream, file)
+  if (nrow(no_freq)) cat("No LF/HF power found (check the column names in these files):\n",
+                         paste0("  ", no_freq$stream, "  ", no_freq$pid, "  ", no_freq$file, "\n"), sep = "", file = stderr())
   k
 }, "Kubios")
 
@@ -333,14 +360,24 @@ kubios_qc <- if (nrow(kubios)) kubios |> select(pid, stream, block, n_beats, cor
 fr_low_beats <- if (nrow(kubios)) kubios |> filter(stream == "facereader", !is.na(n_beats), n_beats < MIN_BLOCK_BEATS) else tibble()
 if (nrow(kubios)) kubios <- kubios |> anti_join(fr_low_beats, by = c("pid", "stream", "block"))
 
+# Display order of the Kubios measures (plots and tables); otherwise facets come out alphabetical
+HRV_ORDER <- c("HR (bpm)", "RMSSD (ms)", "SDNN (ms)", "LF power (ln ms²)", "HF power (ln ms²)")
+hrv_fct <- function(d) mutate(d, measure = factor(measure, levels = intersect(HRV_ORDER, unique(measure))))
 hr_long <- function(s) {
   if (!nrow(kubios)) return(empty_long(attr(kubios, "note")))
   d <- kubios |> filter(stream == s)
   if (!nrow(d)) return(empty_long(paste0("no Kubios results for the ", ifelse(s == "ecg", "ECG", "FaceReader"), " beats yet.")))
-  d |> select(pid, block, HR, RMSSD, SDNN) |>
-    pivot_longer(c(HR, RMSSD, SDNN), names_to = "measure", values_to = "value") |>
-    mutate(measure = recode(measure, HR = "HR (bpm)", RMSSD = "RMSSD (ms)", SDNN = "SDNN (ms)"),
-           block = block_factor(block))
+  # LF and HF power (FFT, ms^2) are analysed as ln(ms^2): raw band power is strongly right-skewed,
+  # so means, mixed models and limits of agreement on the raw scale are driven by a few people.
+  # A power of 0 (or below) has no log and is left out.
+  ln_pow <- function(x) ifelse(!is.na(x) & x > 0, log(x), NA_real_)
+  d |> mutate(LF = ln_pow(LF), HF = ln_pow(HF)) |>
+    select(pid, block, HR, RMSSD, SDNN, LF, HF) |>
+    pivot_longer(c(HR, RMSSD, SDNN, LF, HF), names_to = "measure", values_to = "value") |>
+    mutate(measure = recode(measure, HR = "HR (bpm)", RMSSD = "RMSSD (ms)", SDNN = "SDNN (ms)",
+                            LF = "LF power (ln ms²)", HF = "HF power (ln ms²)"),
+           block = block_factor(block)) |>
+    filter(!is.na(value)) |> arrange(match(measure, HRV_ORDER))
 }
 ecg_hr <- hr_long("ecg")
 fr_hr  <- hr_long("facereader")
@@ -502,18 +539,22 @@ if (ANONYMISE_IDS) {
 n_of <- function(d) if (nrow(d)) n_distinct(d$pid[!is.na(d$value)]) else 0
 ```
 
-Main-study participants`r if (INCLUDE_PILOTS) " and pilots" else ""` with data so far:
-self-report **`r n_of(ratings)`**, SCR **`r n_of(scr)`**, ECG HR/HRV **`r n_of(ecg_hr)`**,
-FaceReader HR/HRV **`r n_of(fr_hr)`**, FaceReader action units **`r n_of(aus)`**.
-The sample is still small, so every test below is **descriptive and exploratory**: it shows
-where the data are heading, not confirmed effects.
+Main-study participants`r if (INCLUDE_PILOTS) " and pilots" else ""`
+with data so far: self-report **`r n_of(ratings)`**, SCR
+**`r n_of(scr)`**, ECG HR/HRV **`r n_of(ecg_hr)`**, FaceReader HR/HRV
+**`r n_of(fr_hr)`**, FaceReader action units **`r n_of(aus)`**. The
+sample is still small, so every test below is **descriptive and
+exploratory**: it shows where the data are heading, not confirmed
+effects.
 
 **How the tests work.** For each measure we fit a linear mixed model
-`value ~ block + (1 | participant)`. The *block effect* is the omnibus F test across the five
-blocks. The three planned contrasts are estimated differences in the measure's own units
-(`*` = p < .05, uncorrected): negative induction vs baseline, positive induction vs baseline,
-and positive vs negative induction. The FaceReader action units are shown descriptively only
-(plots in section 2.5): with ~20 AUs and this few participants, tests would mostly show noise.
+`value ~ block + (1 | participant)`. The *block effect* is the omnibus F
+test across the five blocks. The three planned contrasts are estimated
+differences in the measure's own units (`*` = p \< .05, uncorrected):
+negative induction vs baseline, positive induction vs baseline, and
+positive vs negative induction. The FaceReader action units are shown
+descriptively only (plots in section 2.5): with \~20 AUs and this few
+participants, tests would mostly show noise.
 
 ```{r summary-table, results = "asis"}
 all_main <- bind_rows(
@@ -599,19 +640,23 @@ for (i in seq_along(au_notes)) {   # notes start with the participant ID: show i
 
 FaceReader data can be missing for two reasons:
 
-1. **The face isn't found.** Shown as the percentage of video frames with no face (no
-   expressions or action units for those frames), and the resulting percentage of block time
-   with **no heart-rate signal**: gaps of more than `r MAX_IBI_GAP_S` s between detected beats,
-   which includes FaceReader's ~8.5-s recalibration each time it finds the face again.
-2. **Kubios finds the beat-to-beat (RR) data too noisy.** Shown as the percentage of
-   FaceReader's beats that Kubios corrected as artefacts, with the ECG's for comparison. Blocks
-   with more than `r FLAG_CORRECTED_PCT`% of beats corrected are counted as noisy.
+1.  **The face isn't found.** Shown as the percentage of video frames
+    with no face (no expressions or action units for those frames), and
+    the resulting percentage of block time with **no heart-rate
+    signal**: gaps of more than `r MAX_IBI_GAP_S` s between detected
+    beats, which includes FaceReader's \~8.5-s recalibration each time
+    it finds the face again.
+2.  **Kubios finds the beat-to-beat (RR) data too noisy.** Shown as the
+    percentage of FaceReader's beats that Kubios corrected as artefacts,
+    with the ECG's for comparison. Blocks with more than
+    `r FLAG_CORRECTED_PCT`% of beats corrected are counted as noisy.
 
-Kubios artefact (noise) correction was set to **`r KUBIOS_CORRECTION`** for both the ECG and the
-FaceReader data. Participants without a FaceReader export aren't included here (see the table
-above). Blocks are dropped from the analyses when a face is found in fewer than
-`r 100 * MIN_FACE_VALID`% of frames (action units) or Kubios has fewer than `r MIN_BLOCK_BEATS`
-beats (HR/HRV).
+Kubios artefact (noise) correction was set to **`r KUBIOS_CORRECTION`**
+for both the ECG and the FaceReader data. Participants without a
+FaceReader export aren't included here (see the table above). Blocks are
+dropped from the analyses when a face is found in fewer than
+`r 100 * MIN_FACE_VALID`% of frames (action units) or Kubios has fewer
+than `r MIN_BLOCK_BEATS` beats (HR/HRV).
 
 ```{r fr-missing, results = "asis", fig.height = 3.4}
 if (!nrow(fr_missing)) {
@@ -650,9 +695,10 @@ if (!nrow(fr_missing)) {
 
 ## 2. Differences between blocks
 
-Thin grey lines are individual participants; filled points are block means ± 1 SE.
-Blocks are always plotted in the same order; the order participants did them in is
-counterbalanced (negative or positive block first).
+Thin grey lines are individual participants; filled points are block
+means ± 1 SE. Blocks are always plotted in the same order; the order
+participants did them in is counterbalanced (negative or positive block
+first).
 `r if (!is.null(order_counts) && nrow(order_counts)) paste0("So far: ", paste0(order_counts$n, " × ", order_counts$conditionOrder, collapse = ", "), if (nrow(order_counts) == 1) ". With only one order so far, block effects are still confounded with time in the session." else ".") else ""`
 
 ### 2.1 Self-report (block-end state ratings, 1–7)
@@ -664,30 +710,36 @@ if (nrow(ratings)) { print(plot_blocks(ratings, ncol = 2, ylab = "Rating (1–7)
 
 ### 2.2 Skin conductance (Ledalab CDA)
 
-```{r scr-out, results = "asis"}
+```{r scr-out, results = "asis", fig.height = 6.4}
 show_note(scr)
 if (nrow(scr)) { print(plot_blocks(scr)); print(kable(pretty_tests(test_table(scr)))) }
 ```
 
 ### 2.3 ECG heart rate and HRV (Kubios)
 
-```{r ecg-out, results = "asis"}
+LF (0.04–0.15 Hz) and HF (0.15–0.4 Hz) are Kubios's FFT absolute band
+powers, shown as the natural log of ms² because raw band power is
+strongly skewed. A difference of 0.1 on this scale is roughly a 10%
+difference in power; a difference of 0.69 is a doubling.
+
+```{r ecg-out, results = "asis", fig.height = 6.4}
 show_note(ecg_hr)
-if (nrow(ecg_hr)) { print(plot_blocks(ecg_hr)); print(kable(pretty_tests(test_table(ecg_hr)))) }
+if (nrow(ecg_hr)) { print(plot_blocks(hrv_fct(ecg_hr))); print(kable(pretty_tests(test_table(ecg_hr)))) }
 ```
 
 ### 2.4 FaceReader heart rate and HRV (Kubios on FaceReader's beats)
 
-```{r fr-out, results = "asis"}
+```{r fr-out, results = "asis", fig.height = 6.4}
 show_note(fr_hr)
-if (nrow(fr_hr)) { print(plot_blocks(fr_hr)); print(kable(pretty_tests(test_table(fr_hr)))) }
+if (nrow(fr_hr)) { print(plot_blocks(hrv_fct(fr_hr))); print(kable(pretty_tests(test_table(fr_hr)))) }
 ```
 
 ### 2.5 FaceReader action units
 
-Descriptive only: no statistical tests for the action units in this interim report. The heat
-map shows each AU's mean intensity change from the participant's own baseline (intensity scale
-0–1), averaged across participants; the line plots show the key AUs per participant.
+Descriptive only: no statistical tests for the action units in this
+interim report. The heat map shows each AU's mean intensity change from
+the participant's own baseline (intensity scale 0–1), averaged across
+participants; the line plots show the key AUs per participant.
 
 ```{r au-out, results = "asis", fig.height = 6}
 show_note(aus)
@@ -714,11 +766,13 @@ if (nrow(aus)) {
 
 ## 3. Do FaceReader and ECG agree?
 
-Both sources were run through Kubios with the same five block windows (FaceReader's on its own
-video clock) and the same artefact (noise) correction level (`r KUBIOS_CORRECTION`), so these are the numbers each pipeline delivers as used. Agreement is assessed on one value per
+Both sources were run through Kubios with the same five block windows
+(FaceReader's on its own video clock) and the same artefact (noise)
+correction level (`r KUBIOS_CORRECTION`), so these are the numbers each
+pipeline delivers as used. Agreement is assessed on one value per
 participant (the mean across blocks), so each participant counts once.
 
-```{r agreement, results = "asis"}
+```{r agreement, results = "asis", fig.height = 6.4}
 if (!nrow(ecg_hr) || !nrow(fr_hr)) {
   cat("> **Not shown:** needs Kubios results for both the ECG and the FaceReader beats.\n")
 } else {
@@ -730,16 +784,16 @@ if (!nrow(ecg_hr) || !nrow(fr_hr)) {
     # Bland–Altman plot use these, so each participant counts once.
     pm <- j |> group_by(pid, measure) |>
       summarise(ecg = mean(value_ecg), fr = mean(value_fr), n_blocks = n(), .groups = "drop") |>
-      mutate(Participant = pid_code[pid], diff = fr - ecg, avg = (fr + ecg) / 2)
+      mutate(Participant = pid_code[pid], diff = fr - ecg, avg = (fr + ecg) / 2) |> hrv_fct()
 
     ccc <- function(x, y) 2 * cov(x, y) / (var(x) + var(y) + (mean(x) - mean(y))^2)
     ag <- pm |> group_by(measure) |> summarise(
       Participants = n(),
       `ECG mean` = mean(ecg), `FaceReader mean` = mean(fr),
       `Bias (FR − ECG)` = mean(diff),
-      `95% limits of agreement` = if (n() >= 3) sprintf("%.1f to %.1f", mean(diff) - 1.96 * sd(diff), mean(diff) + 1.96 * sd(diff)) else "–",
+      `95% limits of agreement` = if (n() >= 3) sprintf(if (grepl("ln ", cur_group()$measure, fixed = TRUE)) "%.2f to %.2f" else "%.1f to %.1f", mean(diff) - 1.96 * sd(diff), mean(diff) + 1.96 * sd(diff)) else "–",
       `Mean abs. difference` = mean(abs(diff)),
-      `Mean abs. % difference` = 100 * mean(abs(diff) / ecg),
+      `Mean abs. % difference` = if (grepl("ln ", cur_group()$measure, fixed = TRUE)) NA_real_ else 100 * mean(abs(diff) / ecg),
       r = if (n() >= 3) cor(ecg, fr) else NA_real_,
       CCC = if (n() >= 3) ccc(ecg, fr) else NA_real_, .groups = "drop") |>
       rename(Measure = measure)
@@ -792,17 +846,18 @@ if (!nrow(ecg_hr) || !nrow(fr_hr)) {
 }
 ```
 
-With this few participants the limits of agreement are imprecise; they will narrow (or settle)
-as the sample grows.
+With this few participants the limits of agreement are imprecise; they
+will narrow (or settle) as the sample grows.
 
 # Exploratory: anxiety and depression scores
 
-This part splits participants by their anxiety (GAD-7) and depression (PHQ-9) questionnaire
-scores, using the usual screening cut-offs (≥ `r GAD7_CUTOFF` on GAD-7, ≥ `r PHQ9_CUTOFF` on
-PHQ-9, i.e. at least "moderate"), and shows the same measures as above for each group. With
-this few participants per group it is **purely descriptive: no statistical tests**, and a
-group of one or two people mostly shows those individuals. Participant codes are not shown
-in this part.
+This part splits participants by their anxiety (GAD-7) and depression
+(PHQ-9) questionnaire scores, using the usual screening cut-offs (≥
+`r GAD7_CUTOFF` on GAD-7, ≥ `r PHQ9_CUTOFF` on PHQ-9, i.e. at least
+"moderate"), and shows the same measures as above for each group. With
+this few participants per group it is **purely descriptive: no
+statistical tests**, and a group of one or two people mostly shows those
+individuals. Participant codes are not shown in this part.
 
 ```{r load-quest}
 quest <- safely_load({
@@ -890,25 +945,35 @@ mood_section("phq9", PHQ9_CUTOFF, "PHQ-9")
 
 ## Notes
 
-- **Block-level ratings** are the state ratings given at the end of each block (baseline: after the
-  3-minute fixation), not the ratings of the individual videos.
-- **SCR** is Ledalab continuous decomposition (CDA) over 0–180 s from each block onset:
-  mean phasic driver, number of SCRs above 0.05 µS, and mean tonic level, from Ledalab's
-  event-related (ERA) export.
-- **HR/HRV**: Kubios HRV Scientific on the BIOPAC ECG and, separately, on FaceReader's heart
-  beat log (1:1 lossless video of the webcam), with artefact (noise) correction set to
-  `r KUBIOS_CORRECTION` for both. FaceReader blocks with fewer than
-  `r MIN_BLOCK_BEATS` beats are dropped.
-- **Action units** are FaceReader intensities averaged over frames with a detected face, in the
-  same windows as FaceReader HR/HRV. Blocks with a face in fewer than `r 100 * MIN_FACE_VALID`%
-  of frames are dropped.
-- **Anxiety and depression groups** use the GAD-7 and PHQ-9 totals from the questionnaire
-  battery and the standard screening cut-offs (≥ 10 = at least moderate symptoms). These are
-  screening scores, not diagnoses.
-- Participants: main-study only`r if (INCLUDE_PILOTS) " plus pilots" else ""`; pilot, test and
+- **Block-level ratings** are the state ratings given at the end of each
+  block (baseline: after the 3-minute fixation), not the ratings of the
+  individual videos.
+- **SCR** is Ledalab continuous decomposition (CDA) over 0–180 s from
+  each block onset: mean phasic driver, number of SCRs above 0.05 µS,
+  mean tonic level and maximum phasic driver, from Ledalab's
+  event-related (ERA) export. Mean SCR amplitude is the sum of SCR
+  amplitudes divided by the number of SCRs (AmpSum / nSCR); it is
+  undefined for a block with no SCRs, so those blocks are left out of
+  that measure.
+- **HR/HRV**: Kubios HRV Scientific on the BIOPAC ECG and, separately,
+  on FaceReader's heart beat log (1:1 lossless video of the webcam),
+  with artefact (noise) correction set to `r KUBIOS_CORRECTION` for
+  both. FaceReader blocks with fewer than `r MIN_BLOCK_BEATS` beats are
+  dropped.
+- **Action units** are FaceReader intensities averaged over frames with
+  a detected face, in the same windows as FaceReader HR/HRV. Blocks with
+  a face in fewer than `r 100 * MIN_FACE_VALID`% of frames are dropped.
+- **Anxiety and depression groups** use the GAD-7 and PHQ-9 totals from
+  the questionnaire battery and the standard screening cut-offs (≥ 10 =
+  at least moderate symptoms). These are screening scores, not
+  diagnoses.
+- Participants: main-study
+  only`r if (INCLUDE_PILOTS) " plus pilots" else ""`; pilot, test and
   excluded sessions are set in `participant_status.csv`.
 
-<details><summary>Session info</summary>
+<details>
+
+<summary>Session info</summary>
 
 ```{r session-info, echo = FALSE}
 sessionInfo()

@@ -212,7 +212,7 @@ RAW_PHYSIOLOGY_DIR     <- get0("RAW_PHYSIOLOGY_DIR",     ifnotfound = file.path(
 FACEREADER_RESULTS_DIR <- get0("FACEREADER_RESULTS_DIR", ifnotfound = file.path(SERVER_ROOT, "facereader"))
 COMBINED_DATA_DIR      <- get0("COMBINED_DATA_DIR",      ifnotfound = file.path(SERVER_ROOT, "clean_combined_data"))
 COMBINED_PSYCHO_DIR    <- get0("COMBINED_PSYCHO_DIR",    ifnotfound = file.path(COMBINED_DATA_DIR, "temp"))
-LEDALAB_RESULTS_DIR    <- get0("LEDALAB_RESULTS_DIR",    ifnotfound = file.path(SERVER_ROOT, "ledalab"))
+LEDALAB_RESULTS_DIR    <- get0("LEDALAB_RESULTS_DIR",    ifnotfound = file.path(SERVER_ROOT, "ledalab", "cda"))
 BLOCK_ONSETS_DIR       <- get0("BLOCK_ONSETS_DIR",       ifnotfound = file.path(SERVER_ROOT, "event_onsets", "blocks"))
 FACEREADER_ONSETS_DIR  <- get0("FACEREADER_ONSETS_DIR",  ifnotfound = file.path(SERVER_ROOT, "event_onsets", "facereader_video"))
 FRAME_TIMESTAMP_DIRS   <- get0("FRAME_TIMESTAMP_DIRS",   ifnotfound = c(file.path(SERVER_ROOT, "video"),
@@ -392,10 +392,12 @@ read_kubios_timeseries <- function(path) {
       if (nrow(d)) spec[[length(spec) + 1]] <- cbind(block = blocks[b], block_order = b, d, stringsAsFactors = FALSE)
     }
   }
-  list(beats = rbind_fill(beats), spectrum = rbind_fill(spec))
+  list(beats = rbind_fill(beats), spectrum = rbind_fill(spec), win = win)
 }
 
-combine_kubios <- function(files, source, out_name) {
+# shift_fun (optional): function(pid, r) -> list(shift = s) to add s seconds to the time columns, or
+# list(skip = reason) to leave the participant out. Used for FaceReader (section 2).
+combine_kubios <- function(files, source, out_name, shift_fun = NULL) {
   say("\n== %s: %d candidate Kubios report(s)", source, length(files))
   picked <- pick_per_pid(files, source)
   beats <- list(); spec <- list()
@@ -403,11 +405,19 @@ combine_kubios <- function(files, source, out_name) {
     r <- tryCatch(read_kubios_timeseries(picked[[p]]), error = function(e) e)
     if (inherits(r, "error")) { log_src(source, p, "skipped (unreadable)", basename(picked[[p]]), conditionMessage(r)); next }
     if (!nrow(r$beats)) { log_src(source, p, "skipped (no RR rows)", basename(picked[[p]])); next }
+    note <- NULL
+    if (!is.null(shift_fun)) {
+      sh <- shift_fun(p, r)
+      if (!is.null(sh$skip)) { log_src(source, p, "skipped (time origin)", basename(picked[[p]]), sh$skip); next }
+      tcols <- setdiff(grep("time|block_start_s|block_end_s", names(r$beats), value = TRUE), "t_from_block_start_s")
+      for (k in tcols) r$beats[[k]] <- num(r$beats[[k]]) + sh$shift
+      note <- sprintf("times +%.3f s (Kubios first-beat origin -> FaceReader video time)", sh$shift)
+    }
     meta <- data.frame(participant_id = p, source_file = basename(picked[[p]]), stringsAsFactors = FALSE)
     beats[[p]] <- cbind(meta, r$beats, row.names = NULL)
     if (nrow(r$spectrum)) spec[[p]] <- cbind(meta, r$spectrum, row.names = NULL)
     log_src(source, p, "included", basename(picked[[p]]),
-            sprintf("%d beats, %d blocks", nrow(r$beats), length(unique(r$beats$block))))
+            paste(c(sprintf("%d beats, %d blocks", nrow(r$beats), length(unique(r$beats$block))), note), collapse = "; "))
   }
   b <- rbind_fill(beats)
   if (nrow(b)) say("  columns: %s", paste(setdiff(names(b), c("participant_id", "source_file")), collapse = ", "))
@@ -427,7 +437,52 @@ combine_kubios(ecg_files, "ecg_kubios", "biosignals2_ts_ecg_kubios.csv")
 fr_dirs  <- c(FACEREADER_RESULTS_DIR, file.path(FACEREADER_RESULTS_DIR, "kubios"),
               KUBIOS_RESULTS_DIR, file.path(KUBIOS_RESULTS_DIR, "kubios"))
 fr_files <- list_files(fr_dirs, "^[^_]+_.*facereader.*_hrv\\.csv$")
-combine_kubios(fr_files, "facereader_kubios", "biosignals2_ts_facereader_kubios.csv")
+
+# Time origin (checked 16 Nov 2026): for a beat-time import, Kubios starts its time axis at the
+# FIRST BEAT. kubios/002 (--origin first-beat, the default) therefore writes <pid>_facereader_beats_kubios.txt
+# with its first beat at 0 s, and its Kubios_Samples.csv row shifted by the same amount; the row for the
+# heart beat log itself stays in FaceReader video time. The difference between those two rows is the
+# shift, which is added back here so the shared RR series is on the FaceReader video clock (the same
+# clock as video_time_s in the action-unit file). Reports are checked against both rows using their
+# "Sample limits": a report analysed with the old video-time windows (before 16 Nov) is left out.
+read_samples_rows <- function(path) {
+  if (!file.exists(path)) return(NULL)
+  L <- readLines(path, warn = FALSE, encoding = "UTF-8")
+  L[1] <- sub("^\ufeff", "", L[1])
+  L <- L[nzchar(trimws(L))]
+  if (length(L) < 2) return(list())
+  rows <- strsplit(L[-1], ",", fixed = TRUE)
+  setNames(lapply(rows, function(x) num(x[seq(4, length(x), by = 3)])), vapply(rows, `[`, "", 1))
+}
+FR_SAMPLES_PATH <- file.path(FACEREADER_RESULTS_DIR, "Kubios_Samples.csv")
+FR_SAMPLES <- read_samples_rows(FR_SAMPLES_PATH)
+SAMPLE_TOL_S <- 1.5   # Kubios writes sample limits as hh:mm:ss
+facereader_time_shift <- function(p, r) {
+  if (is.null(FR_SAMPLES)) return(list(skip = paste("no", FR_SAMPLES_PATH, "- run kubios/002")))
+  nm <- names(FR_SAMPLES); pp <- pid_of(nm)
+  k_txt <- nm[pp == p & grepl("_kubios\\.txt$", nm, ignore.case = TRUE)]
+  k_log <- nm[pp == p & grepl("heart beat log", nm, ignore.case = TRUE)]
+  if (!length(k_txt) || !length(k_log))
+    return(list(skip = "no _kubios.txt and heart beat log rows in facereader/Kubios_Samples.csv - rerun kubios/002"))
+  s_txt <- FR_SAMPLES[[k_txt[1]]]; s_log <- FR_SAMPLES[[k_log[1]]]
+  n <- min(length(s_txt), length(s_log))
+  d <- (s_log[seq_len(n)] - s_txt[seq_len(n)]); d <- d[is.finite(d)]
+  if (!length(d)) return(list(skip = "no sample windows in facereader/Kubios_Samples.csv"))
+  shift <- stats::median(d)
+  if (abs(shift) < 1e-6)
+    return(list(skip = "Kubios_Samples.csv rows are unshifted (kubios/002 run with --origin video, before 16 Nov) - rerun kubios/002, then Kubios"))
+  if (is.null(r$win)) return(list(skip = "no 'Sample limits' in the Kubios report, so its time origin can't be checked"))
+  m <- min(nrow(r$win), n)
+  err <- function(s) max(abs(r$win[seq_len(m), 1] - s[seq_len(m)]), na.rm = TRUE)
+  e_new <- err(s_txt); e_old <- err(s_log)
+  if (!is.finite(e_new) || e_new > SAMPLE_TOL_S) {
+    if (is.finite(e_old) && e_old <= SAMPLE_TOL_S)
+      return(list(skip = sprintf("Kubios report uses the old video-time windows (before 16 Nov): redo it in Kubios on %s (first beat %.1f s)", k_txt[1], shift)))
+    return(list(skip = sprintf("Kubios report's sample limits match neither Kubios_Samples.csv row (off by %.1f s) - rerun kubios/002 and Kubios", e_new)))
+  }
+  list(shift = shift)
+}
+combine_kubios(fr_files, "facereader_kubios", "biosignals2_ts_facereader_kubios.csv", shift_fun = facereader_time_shift)
 
 # ── 2b. FaceReader action units (detailed log) ────────────────────────────────
 # Reading follows 03_facial_expression_analysis.Rmd §2.2 / §3.5: metadata rows, then a header row
