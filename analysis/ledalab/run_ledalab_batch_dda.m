@@ -111,7 +111,7 @@ REDO_PIDS = {};
 REDO_ALL  = false;
 
 % Run only these participants (any case); {} = everyone.
-ONLY_PIDS = {'s1250'};   % test one participant first; set to {} for everyone
+ONLY_PIDS = {};   % test one participant first; set to {} for everyone
 
 % ── STEP 0: WHICH FILES TO ANALYSE ────────────────────────────────────────────
 
